@@ -60,7 +60,6 @@ def comparar_listas(extrato_ofx, extrato_bd):
     outros_conciliado = []
     outros_nao_conciliado = []
 
-# 1. Classificar cada item do OFX no seu respectivo bloco
     # 1. Classificar cada item do OFX no seu respectivo bloco
     for item_ofx in extrato_ofx:
         hist = str(item_ofx["historico"]).upper()
@@ -425,6 +424,7 @@ def processar_baixa_cartoes(
     """
     LIMITE_TAXA_DEBITO = Decimal("0.03")  # 3%
     LIMITE_TAXA_CREDITO = Decimal("0.15") # 15%
+    VALOR_ALUGUEL_MAQUININHA = Decimal("108.00") # Tolerância fixa para o aluguel
 
     codcaixa_banco = "02" if int(banco_esperado) == 748 else "07"
 
@@ -442,25 +442,46 @@ def processar_baixa_cartoes(
         else:
             lista_credito_ofx.append(item)
 
+    # Identificar globalmente quais são as primeiras datas com movimento de cartão em cada mês no OFX
+    todas_datas_cartoes = []
+    for item in lista_credito_ofx + lista_debito_ofx:
+        dt = item.get("data")
+        if dt:
+            dt_date = dt.date() if hasattr(dt, "date") else dt
+            todas_datas_cartoes.append(dt_date)
+
+    primeiras_datas_mes = {}
+    for d in sorted(todas_datas_cartoes):
+        chave_mes = (d.year, d.month)
+        if chave_mes not in primeiras_datas_mes:
+            primeiras_datas_mes[chave_mes] = d
+
     # PASSO 2: Dividir as listas Crédito/Débito em grupos por data
     grupos_por_data = {}
 
     def agrupar_por_data(itens, tipo):
         for item in itens:
             dt = item.get("data")
-            dt_str = dt.strftime("%Y-%m-%d") if hasattr(dt, "strftime") else str(dt)[:10]
+            dt_date = dt.date() if hasattr(dt, "date") else dt
+            dt_str = dt_date.strftime("%Y-%m-%d") if hasattr(dt_date, "strftime") else str(dt_date)[:10]
             chave = f"{tipo}_{dt_str}"
             if chave not in grupos_por_data:
                 grupos_por_data[chave] = {
                     "tipo": tipo,
                     "data_str": dt_str,
-                    "data_obj": dt,
+                    "data_obj": dt_date,
                     "itens": []
                 }
             grupos_por_data[chave]["itens"].append(item)
 
     agrupar_por_data(lista_credito_ofx, "credito")
     agrupar_por_data(lista_debito_ofx, "debito")
+
+    # Ordenamos cronologicamente para garantir que o crédito seja avaliado antes do débito no mesmo dia
+    grupos_ordenados = sorted(grupos_por_data.items(), key=lambda x: x[1]["data_obj"])
+
+    # Conjunto para rastrear em quais meses o aluguel de R$ 108,00 já foi aplicado
+    meses_aluguel_aplicado = set()
 
     conexao = fdb.connect(
         dsn=caminho_bd,
@@ -471,7 +492,7 @@ def processar_baixa_cartoes(
     cursor = conexao.cursor()
 
     try:
-        for chave_grupo, grupo in grupos_por_data.items():
+        for chave_grupo, grupo in grupos_ordenados:
             tipo = grupo["tipo"]
             dt_str = grupo["data_str"]
             dt_obj = grupo["data_obj"]
@@ -479,23 +500,22 @@ def processar_baixa_cartoes(
 
             total_liquido_grupo = sum(i["valor"] for i in itens_grupo)
 
-            # PASSO 3: Conferência com o JSON (se já foi salvo, pula o banco)
+            # Conferência com o JSON
             if carregar_json_conciliado(dt_str, tipo):
                 print(f"[CACHE JSON] Grupo {chave_grupo} já conciliado anteriormente. Ignorando baixa duplicada.")
                 continue
 
-            # PASSO 4: Inserção no BD utilizando as regras de % de taxas
             print(f"[PROCESSAMENTO] Avaliando grupo {chave_grupo} | Total Líquido: R$ {total_liquido_grupo:,.2f}")
 
             formas_busca = ('04', '18') if tipo == "debito" else ('05', '17')
             limite_taxa = LIMITE_TAXA_DEBITO if tipo == "debito" else LIMITE_TAXA_CREDITO
 
-            data_limite_bd = dt_obj - timedelta(days=1)
+            # CORREÇÃO: DATAVENCIMENTO < dt_obj para evitar puxar vendas do próprio dia (D+1 TEF)
             cursor.execute("""
                 SELECT IDEXTRATO, VALOR, NUMERODOCUMENTO, HISTORICO, CODFORMA 
                 FROM FEXTRATO 
-                WHERE CODCAIXA = '03' AND COMPENSADO = 'F' AND CODFORMA IN (?, ?) AND DATA <= ?
-            """, (formas_busca[0], formas_busca[1], data_limite_bd))
+                WHERE CODCAIXA = '03' AND COMPENSADO = 'F' AND CODFORMA IN (?, ?) AND DATAVENCIMENTO < ?
+            """, (formas_busca[0], formas_busca[1], dt_obj))
             titulos_aberto = cursor.fetchall()
 
             if not titulos_aberto:
@@ -506,10 +526,31 @@ def processar_baixa_cartoes(
             num_doc = titulos_aberto[0][2]
             historico_orig = titulos_aberto[0][3]
 
-            taxa_calculada = (total_bruto - total_liquido_grupo) / total_bruto
+            diferenca_desconto = total_bruto - total_liquido_grupo
+            taxa_calculada = diferenca_desconto / total_bruto
 
+            ano_mes = (dt_obj.year, dt_obj.month)
+            eh_primeiro_movimento_mes = (ano_mes in primeiras_datas_mes and dt_obj == primeiras_datas_mes[ano_mes])
+            mes_ainda_sem_aluguel = (ano_mes not in meses_aluguel_aplicado)
+
+            aprovado = False
+            tolerancia_aluguel_usada = False
+
+            # 1. Validação padrão por taxa
             if 0 <= taxa_calculada <= limite_taxa:
-                print(f"[VALIDADO] Grupo {chave_grupo} aprovado! Bruto: R$ {total_bruto:,.2f} | Taxa: {taxa_calculada*100:.2f}%")
+                aprovado = True
+            
+            # 2. Validação incluindo o aluguel de R$ 108,00 no primeiro movimento de cartão do mês
+            elif eh_primeiro_movimento_mes and mes_ainda_sem_aluguel and diferenca_desconto > 0:
+                taxa_com_aluguel = (diferenca_desconto - VALOR_ALUGUEL_MAQUININHA) / total_bruto
+                if 0 <= taxa_com_aluguel <= limite_taxa:
+                    aprovado = True
+                    tolerancia_aluguel_usada = True
+                    meses_aluguel_aplicado.add(ano_mes)
+                    print(f"[INFO ALUGUEL] Grupo {chave_grupo} aprovado incluindo o aluguel da maquininha (R$ 108,00) no primeiro movimento do mês!")
+
+            if aprovado:
+                print(f"[VALIDADO] Grupo {chave_grupo} aprovado! Bruto: R$ {total_bruto:,.2f} | Líquido: R$ {total_liquido_grupo:,.2f}" + (" (Com Aluguel)" if tolerancia_aluguel_usada else ""))
 
                 for t in titulos_aberto:
                     cursor.execute(
@@ -545,10 +586,10 @@ def processar_baixa_cartoes(
                     (novo_id_2, codcaixa_banco, total_bruto, historico_orig, num_doc, dt_obj, dt_obj, datetime.now(), dt_obj),
                 )
 
-                # Inserção 3 (Taxa do Cartão)
-                valor_taxa = total_bruto - total_liquido_grupo
+                # Inserção 3 (Taxa do Cartão / Aluguel)
+                valor_taxa = diferenca_desconto
                 novo_id_3 = obter_proximo_id(cursor, "FEXTRATO", "IDEXTRATO")
-                nome_historico_taxa = "TAXA CARTAO DE DEBITO" if tipo == "debito" else "TAXA CARTAO DE CREDITO"
+                nome_historico_taxa = "TAXA CARTAO DE DEBITO E ALUGUEL" if tipo == "debito" else "TAXA CARTAO DE CREDITO E ALUGUEL"
                 cursor.execute(
                     """
                     INSERT INTO FEXTRATO (
