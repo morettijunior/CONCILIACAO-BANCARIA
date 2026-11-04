@@ -19,6 +19,45 @@ ctk.set_appearance_mode("System")
 ctk.set_default_color_theme("blue")
 
 
+class JanelaVersao(ctk.CTkToplevel):
+    """Janela secundária para exibir o histórico de versionamento do sistema"""
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.title("Versionamento do Sistema")
+        self.geometry("550x380")
+        self.resizable(False, False)
+        self.transient(parent)
+        self.grab_set()
+
+        lbl = ctk.CTkLabel(self, text="Histórico de Versões", font=("Arial", 16, "bold"))
+        lbl.pack(pady=(15, 10))
+
+        txt_versao = scrolledtext.ScrolledText(
+            self, wrap=tk.WORD, font=("Consolas", 11), width=60, height=15
+        )
+        txt_versao.pack(padx=20, pady=5, fill="both", expand=True)
+        
+        historico_texto = (
+            "========================================\n"
+            " Versão 1.0.1 (04/11/2026)\n"
+            "========================================\n"
+            "• Inserção do cálculo e exibição automática da\n"
+            "  Diferença de Saldo quando o banco não for\n"
+            "  conciliado.\n"
+            "• Adição do painel de versionamento do sistema.\n\n"
+            "========================================\n"
+            " Versão 1.0.0 (Outubro/2026)\n"
+            "========================================\n"
+            "• Estruturação inicial do sistema de conciliação\n"
+            "  bancária (Sicredi e Sicoob).\n"
+            "• Integração com banco Firebird e regras OFX.\n"
+            "• Automação de baixa de cartões e boletos.\n"
+        )
+        
+        txt_versao.insert(tk.END, historico_texto)
+        txt_versao.configure(state="disabled")
+
+
 class JanelaDebug(ctk.CTkToplevel):
     """Janela secundária e discreta apenas para visualização do log técnico de programação"""
     def __init__(self, parent, log_texto):
@@ -234,8 +273,8 @@ class AppConciliacao(ctk.CTk):
     def __init__(self):
         super().__init__()
 
-        self.title("Sistema de Conciliação Bancária")
-        self.geometry("750x720")
+        self.title("Sistema de Conciliação Bancária - Versão 1.0.1")
+        self.geometry("750x730")
         self.resizable(False, False)
 
         # Armazena o log completo da última execução para o painel de debug
@@ -245,9 +284,9 @@ class AppConciliacao(ctk.CTk):
         self.config = carregar_config()
 
         self.label_titulo = ctk.CTkLabel(
-            self, text="Conciliação Bancária TGA", font=("Arial", 22, "bold")
+            self, text="Conciliação Bancária TGA (Versão 1.0.1)", font=("Arial", 20, "bold")
         )
-        self.label_titulo.pack(pady=10)
+        self.label_titulo.pack(pady=8)
 
         self.btn_regras = ctk.CTkButton(
             self,
@@ -345,9 +384,24 @@ class AppConciliacao(ctk.CTk):
             "Sistema pronto. Verifique os caminhos acima e clique em 'Executar Conciliação'.\n",
         )
 
-        # --- BOTÃO DISCRETO DE DEBUG TÉCNICO NO CANTO INFERIOR ---
+        # --- FRAME DE BOTÕES INFERIORES (Versão e Debug) ---
+        self.frame_botoes_inf = ctk.CTkFrame(self, fg_color="transparent")
+        self.frame_botoes_inf.pack(side="bottom", fill="x", padx=20, pady=5)
+
+        self.btn_versao = ctk.CTkButton(
+            self.frame_botoes_inf,
+            text="ℹ Versão 1.0.1",
+            command=self.abrir_janela_versao,
+            font=("Arial", 11, "bold"),
+            fg_color="#17a2b8",
+            hover_color="#138496",
+            width=120,
+            height=25
+        )
+        self.btn_versao.pack(side="left", anchor="sw")
+
         self.btn_debug = ctk.CTkButton(
-            self,
+            self.frame_botoes_inf,
             text="🔧 Logs / Debug Técnico",
             command=self.abrir_janela_debug,
             font=("Arial", 10),
@@ -357,7 +411,7 @@ class AppConciliacao(ctk.CTk):
             width=150,
             height=25
         )
-        self.btn_debug.pack(side="bottom", anchor="se", padx=20, pady=5)
+        self.btn_debug.pack(side="right", anchor="se")
 
     def procurar_ofx(self):
         arquivo = filedialog.askopenfilename(
@@ -393,6 +447,10 @@ class AppConciliacao(ctk.CTk):
     def abrir_janela_debug(self):
         """Abre a janela secundária contendo todo o log técnico acumulado"""
         JanelaDebug(self, self.log_acumulado)
+
+    def abrir_janela_versao(self):
+        """Abre a janela com o histórico de versionamento"""
+        JanelaVersao(self)
 
     def log(self, mensagem):
         """Acumula o log técnico para a janela de debug"""
@@ -577,6 +635,10 @@ class AppConciliacao(ctk.CTk):
                 texto_tela += "        BANCO NÃO CONCILIADO        \n"
                 texto_tela += "✖" * 40 + "\n\n"
                 texto_tela += "MOTIVO: Os saldos do Banco e do Sistema não conferem.\n\n"
+
+                # Cálculo em destaque da diferença de saldos para facilitar para o usuário
+                diferenca_saldo = val_saldo_ofx - val_saldo_sis
+                texto_tela += f"🚨 DIFERENÇA DE SALDO: R$ {diferenca_saldo:,.2f} 🚨\n\n"
 
                 todas_pendencias_ofx = [
                     ("CARTÕES", pendentes_ofx_cartoes),
