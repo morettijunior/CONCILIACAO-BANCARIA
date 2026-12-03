@@ -13,12 +13,14 @@ from service.bd import (
     saldo_sistema,
 )
 from service.conciliacao import (
+    carregar_config_cartoes,
     carregar_estado_conciliacao,
     chave_item,
     comparar_listas,
     inserir_itens,
     montar_visao_grade,
     normalizar_data_str,
+    salvar_config_cartoes,
     salvar_estado_conciliacao,
 )
 from service.config import carregar_config, salvar_config
@@ -26,6 +28,130 @@ from service.ofx import ler_ofx, saldo_final
 
 ctk.set_appearance_mode("System")
 ctk.set_default_color_theme("blue")
+
+
+class JanelaTaxasCartoes(ctk.CTkToplevel):
+    """Janela secundária para configurar o percentual máximo de taxa dos 3 grupos de cartão"""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.app = parent
+        self.title("Configuração de Taxas de Cartão (%)")
+        self.geometry("460x320")
+        self.resizable(False, False)
+        self.transient(parent)
+        self.grab_set()
+
+        cfg = carregar_config_cartoes()
+        taxas = cfg.get("taxas_percentuais", {})
+
+        ctk.CTkLabel(
+            self,
+            text="Percentual Máximo de Taxa por Grupo (%)",
+            font=("Arial", 15, "bold"),
+        ).pack(pady=(16, 4))
+
+        ctk.CTkLabel(
+            self,
+            text="Salvo automaticamente em Documentos/ConciliacaoBancaria",
+            font=("Arial", 11),
+            text_color="#888888",
+        ).pack(pady=(0, 12))
+
+        form = ctk.CTkFrame(self)
+        form.pack(padx=24, pady=4, fill="x")
+        form.grid_columnconfigure(1, weight=1)
+
+        ctk.CTkLabel(
+            form, text="1 - Débito (%):", font=("Arial", 13, "bold")
+        ).grid(row=0, column=0, padx=14, pady=10, sticky="w")
+        self.entry_debito = ctk.CTkEntry(form, width=110, font=("Consolas", 13))
+        self.entry_debito.insert(0, str(taxas.get("debito", "1.00")).replace(".", ","))
+        self.entry_debito.grid(row=0, column=1, padx=14, pady=10, sticky="e")
+
+        ctk.CTkLabel(
+            form, text="2 - Crédito à Vista (%):", font=("Arial", 13, "bold")
+        ).grid(row=1, column=0, padx=14, pady=10, sticky="w")
+        self.entry_credito_vista = ctk.CTkEntry(form, width=110, font=("Consolas", 13))
+        self.entry_credito_vista.insert(
+            0, str(taxas.get("credito_vista", "3.00")).replace(".", ",")
+        )
+        self.entry_credito_vista.grid(row=1, column=1, padx=14, pady=10, sticky="e")
+
+        ctk.CTkLabel(
+            form, text="3 - Crédito Parcelado (%):", font=("Arial", 13, "bold")
+        ).grid(row=2, column=0, padx=14, pady=10, sticky="w")
+        self.entry_credito_parcelado = ctk.CTkEntry(form, width=110, font=("Consolas", 13))
+        self.entry_credito_parcelado.insert(
+            0, str(taxas.get("credito_parcelado", "15.00")).replace(".", ",")
+        )
+        self.entry_credito_parcelado.grid(row=2, column=1, padx=14, pady=10, sticky="e")
+
+        botoes = ctk.CTkFrame(self, fg_color="transparent")
+        botoes.pack(pady=16)
+
+        ctk.CTkButton(
+            botoes,
+            text="Salvar Taxas",
+            command=self._salvar,
+            font=("Arial", 13, "bold"),
+            fg_color="#28a745",
+            hover_color="#218838",
+            width=140,
+            height=34,
+        ).pack(side="left", padx=8)
+
+        ctk.CTkButton(
+            botoes,
+            text="Cancelar",
+            command=self.destroy,
+            font=("Arial", 12),
+            fg_color="#6c757d",
+            hover_color="#5a6268",
+            width=100,
+            height=34,
+        ).pack(side="left", padx=8)
+
+    def _ler_percentual(self, entry, nome_campo):
+        bruto = entry.get().strip().replace("%", "").replace(",", ".")
+        try:
+            valor = Decimal(bruto)
+        except Exception:
+            raise ValueError(f"Valor inválido para '{nome_campo}'.")
+        if valor < Decimal("0") or valor > Decimal("100"):
+            raise ValueError(f"O percentual de '{nome_campo}' deve estar entre 0% e 100%.")
+        return valor
+
+    def _salvar(self):
+        try:
+            deb = self._ler_percentual(self.entry_debito, "1 - Débito")
+            cred_v = self._ler_percentual(
+                self.entry_credito_vista, "2 - Crédito à Vista"
+            )
+            cred_p = self._ler_percentual(
+                self.entry_credito_parcelado, "3 - Crédito Parcelado"
+            )
+        except ValueError as e:
+            messagebox.showwarning("Valor Inválido", str(e))
+            return
+
+        ok = salvar_config_cartoes(
+            {
+                "debito": deb,
+                "credito_vista": cred_v,
+                "credito_parcelado": cred_p,
+            }
+        )
+        if ok:
+            self.app.log(
+                f"[CARTÕES] Taxas atualizadas: Débito {deb:.2f}% | Crédito à Vista {cred_v:.2f}% | Crédito Parcelado {cred_p:.2f}%."
+            )
+            messagebox.showinfo("Sucesso", "Percentuais de cartão salvos com sucesso!")
+            self.destroy()
+        else:
+            messagebox.showerror(
+                "Erro", "Não foi possível salvar o arquivo config_cartoes.json."
+            )
 
 
 class JanelaConciliados(ctk.CTkToplevel):
@@ -200,7 +326,7 @@ class JanelaVersao(ctk.CTkToplevel):
     def __init__(self, parent):
         super().__init__(parent)
         self.title("Versionamento do Sistema")
-        self.geometry("550x400")
+        self.geometry("560x440")
         self.resizable(False, False)
         self.transient(parent)
         self.grab_set()
@@ -211,11 +337,32 @@ class JanelaVersao(ctk.CTkToplevel):
         lbl.pack(pady=(15, 10))
 
         txt_versao = scrolledtext.ScrolledText(
-            self, wrap=tk.WORD, font=("Consolas", 11), width=60, height=16
+            self, wrap=tk.WORD, font=("Consolas", 11), width=62, height=18
         )
         txt_versao.pack(padx=20, pady=5, fill="both", expand=True)
 
         historico_texto = (
+            "========================================\n"
+            " Versão 1.1.0 (03/12/2026)\n"
+            "========================================\n"
+            "• Reativação e redesenho da baixa automática\n"
+            "  de cartões Sicredi (Crédito à Vista,\n"
+            "  Débito e Crédito Parcelado/Antecipação).\n"
+            "• Gravação automática do vínculo entre OFX\n"
+            "  e lançamentos gerados no BD (entrada +\n"
+            "  tarifa) em conciliacoes_manuais.json.\n"
+            "• Botão 'Taxas Cartões' na interface para\n"
+            "  ajustar os percentuais máximos sem alterar\n"
+            "  o código (salvo em config_cartoes.json).\n"
+            "• Filtros por CODFORMA (04/18 Débito, 05/17\n"
+            "  Crédito à Vista, 06 Parcelado/Antecipação)\n"
+            "  e DATAVENCIMENTO <= data do OFX.\n"
+            "• Detecção mensal do aluguel da maquininha +\n"
+            "  PINPAD (R$ 108,01) a partir do dia 01 até\n"
+            "  ocorrer no mês, retornando só no próximo.\n"
+            "• Baixa agrupada no FEXTRATO (saídas por\n"
+            "  título no Caixa 03, entrada consolidada e\n"
+            "  tarifa no Caixa 02).\n\n"
             "========================================\n"
             " Versão 1.0.1 (04/11/2026)\n"
             "========================================\n"
@@ -226,8 +373,7 @@ class JanelaVersao(ctk.CTkToplevel):
             "• Vínculo manual multi-itens por clique com\n"
             "  validação automática de soma e gravação\n"
             "  automática ao vincular ou desfazer.\n"
-            "• Exibição de Diferença de Saldo.\n"
-            "• Rotina automática de cartões pausada.\n\n"
+            "• Exibição de Diferença de Saldo.\n\n"
             "========================================\n"
             " Versão 1.0.0 (Outubro/2026)\n"
             "========================================\n"
@@ -479,7 +625,7 @@ class AppConciliacao(ctk.CTk):
     def __init__(self):
         super().__init__()
 
-        self.title("Sistema de Conciliação Bancária - Versão 1.0.1")
+        self.title("Sistema de Conciliação Bancária - Versão 1.1.0")
         self.geometry("1040x780")
         self.minsize(900, 680)
 
@@ -500,7 +646,7 @@ class AppConciliacao(ctk.CTk):
 
         self.label_titulo = ctk.CTkLabel(
             self,
-            text="Conciliação Bancária TGA (Versão 1.0.1)",
+            text="Conciliação Bancária TGA (Versão 1.1.0)",
             font=("Arial", 19, "bold"),
         )
         self.label_titulo.pack(pady=(8, 4))
@@ -560,9 +706,21 @@ class AppConciliacao(ctk.CTk):
             fg_color="#6c757d",
             hover_color="#5a6268",
             height=34,
-            width=135,
+            width=130,
         )
         self.btn_regras.pack(side="right", padx=(6, 12), pady=8)
+
+        self.btn_taxas_cartoes = ctk.CTkButton(
+            self.frame_banco,
+            text="💳 Taxas Cartões",
+            command=self.abrir_tela_taxas_cartoes,
+            font=("Arial", 12, "bold"),
+            fg_color="#8e44ad",
+            hover_color="#732d91",
+            height=34,
+            width=145,
+        )
+        self.btn_taxas_cartoes.pack(side="right", padx=6, pady=8)
 
         self.btn_ver_conciliados = ctk.CTkButton(
             self.frame_banco,
@@ -572,7 +730,7 @@ class AppConciliacao(ctk.CTk):
             fg_color="#1f6feb",
             hover_color="#1a56c4",
             height=34,
-            width=165,
+            width=160,
         )
         self.btn_ver_conciliados.pack(side="right", padx=6, pady=8)
 
@@ -686,7 +844,7 @@ class AppConciliacao(ctk.CTk):
 
         self.btn_versao = ctk.CTkButton(
             self.frame_botoes_inf,
-            text="ℹ Versão 1.0.1",
+            text="ℹ Versão 1.1.0",
             command=self.abrir_janela_versao,
             font=("Arial", 11, "bold"),
             fg_color="#17a2b8",
@@ -737,6 +895,9 @@ class AppConciliacao(ctk.CTk):
 
     def abrir_tela_regras(self):
         JanelaGerenciarRegras(self)
+
+    def abrir_tela_taxas_cartoes(self):
+        JanelaTaxasCartoes(self)
 
     def abrir_janela_conciliados(self):
         if (
@@ -910,6 +1071,7 @@ class AppConciliacao(ctk.CTk):
         self._persistir_estado_automaticamente("Desfazer")
 
     def recalcular_grade_em_memoria(self):
+        banco_esperado = self.banco_var.get()
         todos_ofx = list(self.pendentes_ofx)
         todos_bd = list(self.pendentes_bd)
         for g in self.grupos_conciliados:
@@ -921,13 +1083,13 @@ class AppConciliacao(ctk.CTk):
                 todos_bd.extend(g.get("bd_itens", []))
 
         (
-            _,
-            _,
+            cartoes_conc,
+            cartoes_nao_conc,
             boletos_conc,
             boletos_nao_conc,
             outros_conc,
             outros_nao_conc,
-        ) = comparar_listas(todos_ofx, todos_bd)
+        ) = comparar_listas(todos_ofx, todos_bd, banco_esperado=banco_esperado)
 
         estado_atual = {
             "grupos_manuais": self.grupos_manuais,
@@ -946,6 +1108,8 @@ class AppConciliacao(ctk.CTk):
             boletos_nao_conc,
             outros_nao_conc,
             estado_atual,
+            cartoes_conc=cartoes_conc,
+            cartoes_nao_conc=cartoes_nao_conc,
         )
 
         self.grupos_conciliados = grupos_conc
@@ -1087,7 +1251,7 @@ class AppConciliacao(ctk.CTk):
                 boletos_nao_conc,
                 outros_conc,
                 outros_nao_conc,
-            ) = comparar_listas(lista_ofx, lista_bd)
+            ) = comparar_listas(lista_ofx, lista_bd, banco_esperado=banco_esperado)
 
             total_nao_conciliados = (
                 len(cartoes_nao_conc) + len(boletos_nao_conc) + len(outros_nao_conc)
@@ -1096,8 +1260,10 @@ class AppConciliacao(ctk.CTk):
             self.log(f"-> Total de registros no BD: {len(lista_bd)}")
             self.log(f"-> Não conciliados (antes das regras): {total_nao_conciliados}")
 
+            cartoes_baixados_info = []
+
             if total_nao_conciliados > 0:
-                self.log("\nAplicando regras automáticas aos itens não conciliados...")
+                self.log("\nAplicando regras automáticas e baixa de cartões...")
 
                 class RedirecionadorPrint:
                     def __init__(self, callback_log):
@@ -1120,29 +1286,65 @@ class AppConciliacao(ctk.CTk):
                     cartoes_conc,
                     boletos_conc,
                     outros_conc,
+                    cartoes_baixados_info=cartoes_baixados_info,
                 )
-                self.log("[INFO] Baixa automática de cartões temporariamente pausada.")
                 sys.stdout = sys.__stdout__
 
                 lista_bd = consultar_extrato(banco_esperado, caminho_extrato, caminho_banco)
                 (
-                    _,
+                    cartoes_conc,
                     _,
                     boletos_conc,
                     boletos_nao_conc,
                     outros_conc,
                     outros_nao_conc,
-                ) = comparar_listas(lista_ofx, lista_bd)
+                ) = comparar_listas(
+                    lista_ofx,
+                    lista_bd,
+                    banco_esperado=banco_esperado,
+                    cartoes_baixados_info=cartoes_baixados_info,
+                )
+
+            estado_disco = carregar_estado_conciliacao()
+            self.grupos_manuais = list(estado_disco.get("grupos_manuais", []))
+            self.desfeitos_auto = list(estado_disco.get("desfeitos_auto", []))
+
+            if cartoes_baixados_info:
+                gravou_novo_link = False
+                for par_c in cartoes_baixados_info:
+                    bd_lista_c = par_c.get("bd_itens") or [par_c["bd"]]
+                    ofx_k = chave_item("OFX", par_c["ofx"])
+                    bd_ks = [chave_item("BD", b) for b in bd_lista_c]
+                    ja_existe = any(
+                        g.get("ofx_chaves") == [ofx_k] and g.get("bd_chaves") == bd_ks
+                        for g in self.grupos_manuais
+                    )
+                    if not ja_existe:
+                        self.grupos_manuais.append(
+                            {
+                                "id_grupo": str(uuid.uuid4()),
+                                "data_ref": normalizar_data_str(par_c["ofx"].get("data")),
+                                "ofx_chaves": [ofx_k],
+                                "bd_chaves": bd_ks,
+                            }
+                        )
+                        gravou_novo_link = True
+
+                if gravou_novo_link:
+                    salvar_estado_conciliacao(self.grupos_manuais, self.desfeitos_auto)
+                    estado_disco = {
+                        "grupos_manuais": list(self.grupos_manuais),
+                        "desfeitos_auto": list(self.desfeitos_auto),
+                    }
+                    self.log(
+                        "[JSON] Vínculo automático de cartão (OFX x BD) gravado em conciliacoes_manuais.json."
+                    )
 
             data_limite_ofx = lista_ofx[-1]["data"] if lista_ofx else None
             total_sistema = saldo_sistema(banco_esperado, caminho_banco, data_limite_ofx)
 
             self.val_saldo_ofx = saldo_banco if saldo_banco is not None else Decimal("0.00")
             self.val_saldo_sis = total_sistema if total_sistema is not None else Decimal("0.00")
-
-            estado_disco = carregar_estado_conciliacao()
-            self.grupos_manuais = list(estado_disco.get("grupos_manuais", []))
-            self.desfeitos_auto = list(estado_disco.get("desfeitos_auto", []))
 
             (
                 grupos_conc,
@@ -1157,6 +1359,8 @@ class AppConciliacao(ctk.CTk):
                 boletos_nao_conc,
                 outros_nao_conc,
                 estado_disco,
+                cartoes_conc=cartoes_conc,
+                cartoes_nao_conc=cartoes_nao_conc,
             )
 
             self.grupos_conciliados = grupos_conc
