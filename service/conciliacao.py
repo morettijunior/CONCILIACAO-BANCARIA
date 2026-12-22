@@ -238,8 +238,8 @@ def chave_item(origem, item):
 
 
 def _eh_boleto_bd(item):
-    hist = str(item.get("historico", "")).upper()
-    return "LIQUIDAÇÃO DE COBRANÇA" in hist or "LIQUIDACAO DE COBRANCA" in hist
+    hist = _normalizar_historico(item.get("historico", ""))
+    return "LIQUIDACAO DE COBRANCA" in hist
 
 
 def comparar_listas(
@@ -301,6 +301,50 @@ def comparar_listas(
                     "ofx": ofx_casado,
                     "bd_itens": bd_casados,
                     "bd": bd_casados[0],
+                }
+            )
+
+    # Caso os lançamentos de cartão já existam no BD (ex.: rodada seguinte ou baixa prévia),
+    # pareia pela data e pela soma dos lançamentos do BD com o líquido do OFX
+    for item_ofx in list(extrato_ofx):
+        if item_ofx.get("_consumido_cartao") or item_ofx.get("bloco") != "cartoes":
+            continue
+
+        val_ofx = Decimal(str(item_ofx.get("valor", 0)))
+        dt_ofx = normalizar_data_str(item_ofx.get("data"))
+
+        candidatos_mesma_data = [
+            b for b in bd_pendentes if normalizar_data_str(b.get("data")) == dt_ofx
+        ]
+
+        par_bd_encontrado = None
+        for i in range(len(candidatos_mesma_data)):
+            for j in range(i + 1, len(candidatos_mesma_data)):
+                b1 = candidatos_mesma_data[i]
+                b2 = candidatos_mesma_data[j]
+                soma_2 = Decimal(str(b1.get("valor", 0))) + Decimal(str(b2.get("valor", 0)))
+                if abs(soma_2 - val_ofx) < Decimal("0.01"):
+                    par_bd_encontrado = [b1, b2]
+                    break
+            if par_bd_encontrado:
+                break
+
+        if not par_bd_encontrado:
+            for b1 in candidatos_mesma_data:
+                if abs(Decimal(str(b1.get("valor", 0))) - val_ofx) < Decimal("0.01"):
+                    par_bd_encontrado = [b1]
+                    break
+
+        if par_bd_encontrado:
+            item_ofx["_consumido_cartao"] = True
+            for b_usado in par_bd_encontrado:
+                if b_usado in bd_pendentes:
+                    bd_pendentes.remove(b_usado)
+            cartoes_conciliado.append(
+                {
+                    "ofx": item_ofx,
+                    "bd_itens": par_bd_encontrado,
+                    "bd": par_bd_encontrado[0],
                 }
             )
 
@@ -367,6 +411,8 @@ def comparar_listas(
                         bd_pendentes.remove(l_bd)
 
     for item_bd in bd_pendentes:
+        if _eh_boleto_bd(item_bd) and not boletos_ofx_pendentes:
+            continue
         outros_nao_conciliado.append({"origem": "BD", "item": item_bd})
 
     return (
@@ -587,8 +633,18 @@ def montar_visao_grade(
     pendentes_ofx = [
         it_o for idx_o, it_o in enumerate(lista_ofx) if idx_o not in consumidos_ofx
     ]
+
+    tem_boleto_ofx_pendente = any(
+        it_o.get("bloco") == "boletos"
+        or "LIQUIDACAO COBRANCA" in _normalizar_historico(it_o.get("historico", ""))
+        for it_o in pendentes_ofx
+    )
+
     pendentes_bd = [
-        it_b for idx_b, it_b in enumerate(lista_bd) if idx_b not in consumidos_bd
+        it_b
+        for idx_b, it_b in enumerate(lista_bd)
+        if idx_b not in consumidos_bd
+        and not (_eh_boleto_bd(it_b) and not tem_boleto_ofx_pendente)
     ]
 
     return grupos_conciliados, pendentes_ofx, pendentes_bd, grupos_manuais_ativos

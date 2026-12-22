@@ -1,5 +1,6 @@
 from datetime import datetime
 from decimal import Decimal
+import itertools
 import sys
 import tkinter as tk
 from tkinter import filedialog, messagebox, scrolledtext
@@ -25,9 +26,316 @@ from service.conciliacao import (
 )
 from service.config import carregar_config, salvar_config
 from service.ofx import ler_ofx, saldo_final
+from service.relatorio_pendentes import (
+    abrir_pdf_temporario,
+    gerar_pdf_pendentes_temp,
+)
 
 ctk.set_appearance_mode("System")
 ctk.set_default_color_theme("blue")
+
+
+def calcular_sugestoes_exatas(pendentes_ofx, pendentes_bd, max_itens=8):
+    """
+    Gera sugestões de conciliação exata (sem tolerância), mesma data e mesmo sinal:
+      - N OFX -> 1 BD (2 a max_itens)
+      - 1 OFX -> N BD (2 a max_itens)
+    Regra de corte: se em uma mesma data/sinal houver mais de 8 pendentes em um só lado,
+    não calcula combinações para aquele grupo e emite aviso.
+    Retorna: (lista_sugestoes, lista_avisos)
+    """
+    sugestoes = []
+    avisos = []
+
+    grupos_ofx = {}
+    for idx, it in enumerate(pendentes_ofx):
+        val = Decimal(str(it.get("valor", 0)))
+        if val == 0:
+            continue
+        dt = normalizar_data_str(it.get("data"))
+        sinal = 1 if val > 0 else -1
+        grupos_ofx.setdefault((dt, sinal), []).append((idx, it, val))
+
+    grupos_bd = {}
+    for idx, it in enumerate(pendentes_bd):
+        val = Decimal(str(it.get("valor", 0)))
+        if val == 0:
+            continue
+        dt = normalizar_data_str(it.get("data"))
+        sinal = 1 if val > 0 else -1
+        grupos_bd.setdefault((dt, sinal), []).append((idx, it, val))
+
+    chaves_comuns = sorted(set(grupos_ofx.keys()) & set(grupos_bd.keys()))
+
+    for dt, sinal in chaves_comuns:
+        itens_o = grupos_ofx[(dt, sinal)]
+        itens_b = grupos_bd[(dt, sinal)]
+        sinal_txt = "Crédito (+)" if sinal > 0 else "Débito (-)"
+        dt_br = dt
+        partes_dt = dt.split("-")
+        if len(partes_dt) == 3:
+            dt_br = f"{partes_dt[2]}/{partes_dt[1]}/{partes_dt[0]}"
+
+        if len(itens_o) > max_itens or len(itens_b) > max_itens:
+            avisos.append(
+                f"Data {dt_br} ({sinal_txt}): devido ao grande número de itens não conciliados "
+                f"(OFX: {len(itens_o)} | TGA: {len(itens_b)} — limite de {max_itens} por lado), "
+                f"não foi possível gerar sugestões."
+            )
+            continue
+
+        # 1) N OFX -> 1 BD
+        if len(itens_o) >= 2:
+            for r in range(2, min(max_itens, len(itens_o)) + 1):
+                for combo in itertools.combinations(itens_o, r):
+                    soma_combo = sum((c[2] for c in combo), Decimal("0"))
+                    for b_item in itens_b:
+                        if soma_combo == b_item[2]:
+                            sugestoes.append(
+                                {
+                                    "data": dt,
+                                    "data_br": dt_br,
+                                    "direcao": "N_OFX_1_BD",
+                                    "valor_total": b_item[2],
+                                    "ofx_indices": [c[0] for c in combo],
+                                    "bd_indices": [b_item[0]],
+                                    "ofx_itens": [c[1] for c in combo],
+                                    "bd_itens": [b_item[1]],
+                                }
+                            )
+
+        # 2) 1 OFX -> N BD
+        if len(itens_b) >= 2:
+            for r in range(2, min(max_itens, len(itens_b)) + 1):
+                for combo in itertools.combinations(itens_b, r):
+                    soma_combo = sum((c[2] for c in combo), Decimal("0"))
+                    for o_item in itens_o:
+                        if soma_combo == o_item[2]:
+                            sugestoes.append(
+                                {
+                                    "data": dt,
+                                    "data_br": dt_br,
+                                    "direcao": "1_OFX_N_BD",
+                                    "valor_total": o_item[2],
+                                    "ofx_indices": [o_item[0]],
+                                    "bd_indices": [c[0] for c in combo],
+                                    "ofx_itens": [o_item[1]],
+                                    "bd_itens": [c[1] for c in combo],
+                                }
+                            )
+
+    return sugestoes, avisos
+
+
+class JanelaSugestoes(ctk.CTkToplevel):
+    """Janela ampla para exibir todas as opções de conciliação sugestiva (OPCAO 1, OPCAO 2, ...)"""
+
+    def __init__(self, parent, sugestoes, avisos):
+        super().__init__(parent)
+        self.app = parent
+        self.sugestoes = list(sugestoes or [])
+        self.avisos = list(avisos or [])
+        self.title("Sugestões de Conciliação Exata")
+        self.geometry("1040x680")
+        self.minsize(880, 520)
+        self.transient(parent)
+
+        self.grid_columnconfigure(0, weight=1)
+        self.grid_rowconfigure(2, weight=1)
+
+        topo = ctk.CTkFrame(self)
+        topo.grid(row=0, column=0, sticky="ew", padx=16, pady=(12, 6))
+
+        ctk.CTkLabel(
+            topo,
+            text=f"💡 SUGESTÕES DE CONCILIAÇÃO EXATA ({len(self.sugestoes)} encontrada(s))",
+            font=("Arial", 14, "bold"),
+            text_color="#f39c12",
+        ).pack(side="left", padx=12, pady=8)
+
+        ctk.CTkLabel(
+            topo,
+            text="Mesma data • Mesmo sinal • Diferença R$ 0,00 (não concilia automático)",
+            font=("Arial", 11),
+            text_color="#888888",
+        ).pack(side="right", padx=12, pady=8)
+
+        if self.avisos:
+            frame_avisos = ctk.CTkFrame(self, fg_color="#4a2c2a")
+            frame_avisos.grid(row=1, column=0, sticky="ew", padx=16, pady=(0, 6))
+            texto_avisos = "\n".join(f"⚠ {a}" for a in self.avisos)
+            ctk.CTkLabel(
+                frame_avisos,
+                text=texto_avisos,
+                font=("Consolas", 11, "bold"),
+                text_color="#ffb3b3",
+                justify="left",
+                anchor="w",
+            ).pack(fill="x", padx=12, pady=8)
+
+        self.scroll = ctk.CTkScrollableFrame(
+            self,
+            label_text="Opções encontradas (selecione para marcar na grade e conferir)",
+            label_font=("Arial", 12, "bold"),
+        )
+        self.scroll.grid(row=2, column=0, sticky="nsew", padx=16, pady=(0, 8))
+
+        if not self.sugestoes:
+            ctk.CTkLabel(
+                self.scroll,
+                text="Nenhuma sugestão exata encontrada para os pendentes atuais.",
+                font=("Arial", 13),
+                text_color="#b0b0b0",
+            ).pack(pady=24)
+        else:
+            for num, sug in enumerate(self.sugestoes, start=1):
+                self._criar_card_opcao(num, sug)
+
+        rodape = ctk.CTkFrame(self, fg_color="transparent")
+        rodape.grid(row=3, column=0, sticky="ew", padx=16, pady=(0, 12))
+
+        ctk.CTkButton(
+            rodape,
+            text="Copiar Relatório em Texto",
+            command=self._copiar_texto,
+            font=("Arial", 12, "bold"),
+            fg_color="#1f6feb",
+            hover_color="#1a56c4",
+            height=32,
+            width=210,
+        ).pack(side="left")
+
+        ctk.CTkButton(
+            rodape,
+            text="Fechar",
+            command=self.destroy,
+            font=("Arial", 12),
+            fg_color="#6c757d",
+            hover_color="#5a6268",
+            height=32,
+            width=110,
+        ).pack(side="right")
+
+    def _criar_card_opcao(self, num, sug):
+        dir_txt = (
+            "Vários OFX ➔ 1 TGA"
+            if sug["direcao"] == "N_OFX_1_BD"
+            else "1 OFX ➔ Vários TGA"
+        )
+        tot_fmt = self.app._formatar_moeda(sug["valor_total"])
+
+        card = ctk.CTkFrame(
+            self.scroll,
+            fg_color="#23272e",
+            border_width=1,
+            border_color="#3b4252",
+        )
+        card.pack(fill="x", padx=6, pady=6)
+        card.grid_columnconfigure(0, weight=1)
+        card.grid_columnconfigure(1, weight=1)
+
+        header = ctk.CTkFrame(card, fg_color="#2c3e50")
+        header.grid(row=0, column=0, columnspan=2, sticky="ew", padx=6, pady=(6, 4))
+
+        ctk.CTkLabel(
+            header,
+            text=f"OPCAO {num}  |  {sug['data_br']}  |  {dir_txt}  |  Total: R$ {tot_fmt}  |  Dif.: R$ 0,00",
+            font=("Consolas", 12, "bold"),
+            text_color="#f1c40f",
+        ).pack(side="left", padx=10, pady=6)
+
+        ctk.CTkButton(
+            header,
+            text="Marcar na Grade",
+            width=140,
+            height=26,
+            font=("Arial", 11, "bold"),
+            fg_color="#28a745",
+            hover_color="#218838",
+            command=lambda s=sug: self._aplicar_opcao(s),
+        ).pack(side="right", padx=8, pady=5)
+
+        linhas_ofx = "\n".join(
+            f"• {self.app._formatar_data(it.get('data'))} | R$ {self.app._formatar_moeda(it.get('valor'))} | {str(it.get('historico', ''))}"
+            for it in sug["ofx_itens"]
+        )
+        linhas_bd = "\n".join(
+            f"• {self.app._formatar_data(it.get('data'))} | R$ {self.app._formatar_moeda(it.get('valor'))} | {str(it.get('historico', ''))}"
+            for it in sug["bd_itens"]
+        )
+
+        bloco_ofx = ctk.CTkFrame(card, fg_color="#1b1f24")
+        bloco_ofx.grid(row=1, column=0, sticky="nsew", padx=(6, 3), pady=(0, 6))
+        ctk.CTkLabel(
+            bloco_ofx,
+            text=f"BANCO (OFX) — {len(sug['ofx_itens'])} item(ns)",
+            font=("Arial", 11, "bold"),
+            text_color="#74b9ff",
+            anchor="w",
+        ).pack(fill="x", padx=8, pady=(6, 2))
+        ctk.CTkLabel(
+            bloco_ofx,
+            text=linhas_ofx,
+            font=("Consolas", 11),
+            text_color="#ffffff",
+            justify="left",
+            anchor="w",
+        ).pack(fill="x", padx=8, pady=(0, 6))
+
+        bloco_bd = ctk.CTkFrame(card, fg_color="#1b1f24")
+        bloco_bd.grid(row=1, column=1, sticky="nsew", padx=(3, 6), pady=(0, 6))
+        ctk.CTkLabel(
+            bloco_bd,
+            text=f"TGA (BD) — {len(sug['bd_itens'])} item(ns)",
+            font=("Arial", 11, "bold"),
+            text_color="#74b9ff",
+            anchor="w",
+        ).pack(fill="x", padx=8, pady=(6, 2))
+        ctk.CTkLabel(
+            bloco_bd,
+            text=linhas_bd,
+            font=("Consolas", 11),
+            text_color="#ffffff",
+            justify="left",
+            anchor="w",
+        ).pack(fill="x", padx=8, pady=(0, 6))
+
+    def _aplicar_opcao(self, sug):
+        self.app.aplicar_sugestao_na_selecao(sug)
+        self.destroy()
+
+    def _copiar_texto(self):
+        partes = []
+        if self.avisos:
+            partes.append("=== AVISOS ===")
+            partes.extend(f"- {a}" for a in self.avisos)
+            partes.append("")
+
+        for num, sug in enumerate(self.sugestoes, start=1):
+            dir_txt = (
+                "Vários OFX -> 1 TGA"
+                if sug["direcao"] == "N_OFX_1_BD"
+                else "1 OFX -> Vários TGA"
+            )
+            partes.append(
+                f"OPCAO {num} | {sug['data_br']} | {dir_txt} | Total: R$ {self.app._formatar_moeda(sug['valor_total'])}"
+            )
+            partes.append("  OFX:")
+            for it in sug["ofx_itens"]:
+                partes.append(
+                    f"    - {self.app._formatar_data(it.get('data'))} | R$ {self.app._formatar_moeda(it.get('valor'))} | {it.get('historico', '')}"
+                )
+            partes.append("  TGA (BD):")
+            for it in sug["bd_itens"]:
+                partes.append(
+                    f"    - {self.app._formatar_data(it.get('data'))} | R$ {self.app._formatar_moeda(it.get('valor'))} | {it.get('historico', '')}"
+                )
+            partes.append("")
+
+        conteudo = "\n".join(partes).strip() or "Nenhuma sugestão disponível."
+        self.clipboard_clear()
+        self.clipboard_append(conteudo)
+        messagebox.showinfo("Copiado", "Relatório de sugestões copiado para a área de transferência!")
 
 
 class JanelaTaxasCartoes(ctk.CTkToplevel):
@@ -326,7 +634,7 @@ class JanelaVersao(ctk.CTkToplevel):
     def __init__(self, parent):
         super().__init__(parent)
         self.title("Versionamento do Sistema")
-        self.geometry("560x440")
+        self.geometry("560x480")
         self.resizable(False, False)
         self.transient(parent)
         self.grab_set()
@@ -337,11 +645,29 @@ class JanelaVersao(ctk.CTkToplevel):
         lbl.pack(pady=(15, 10))
 
         txt_versao = scrolledtext.ScrolledText(
-            self, wrap=tk.WORD, font=("Consolas", 11), width=62, height=18
+            self, wrap=tk.WORD, font=("Consolas", 11), width=62, height=20
         )
         txt_versao.pack(padx=20, pady=5, fill="both", expand=True)
 
         historico_texto = (
+            "========================================\n"
+            " Versão 1.2.0 (22/12/2026)\n"
+            "========================================\n"
+            "• Impressão da tela de pendentes em PDF\n"
+            "  temporário (%TEMP%), com escolha entre\n"
+            "  Retrato e Paisagem e pré-visualização\n"
+            "  no visualizador do Windows.\n"
+            "• Conciliação Sugestiva (sem vínculo\n"
+            "  automático): combinações exatas (R$ 0,00),\n"
+            "  mesma data e mesmo sinal (N OFX -> 1 TGA\n"
+            "  e 1 OFX -> N TGA, de 2 até 8 itens).\n"
+            "• Aviso automático caso haja mais de 8\n"
+            "  pendentes em um só lado na mesma data/sinal.\n"
+            "• Janela ampla de Sugestões (OPCAO 1, 2...)\n"
+            "  com cópia em texto e botão para marcar\n"
+            "  a opção diretamente na grade.\n"
+            "• Ocultação de boletos já baixados do BD\n"
+            "  quando não há boletos pendentes no OFX.\n\n"
             "========================================\n"
             " Versão 1.1.0 (03/12/2026)\n"
             "========================================\n"
@@ -625,7 +951,7 @@ class AppConciliacao(ctk.CTk):
     def __init__(self):
         super().__init__()
 
-        self.title("Sistema de Conciliação Bancária - Versão 1.1.0")
+        self.title("Sistema de Conciliação Bancária - Versão 1.2.0")
         self.geometry("1040x780")
         self.minsize(900, 680)
 
@@ -643,10 +969,13 @@ class AppConciliacao(ctk.CTk):
         self.pendentes_bd = []
         self.selecionados_ofx = set()
         self.selecionados_bd = set()
+        self.sugestoes_atuais = []
+        self.avisos_sugestoes = []
+        self.status_texto_atual = ""
 
         self.label_titulo = ctk.CTkLabel(
             self,
-            text="Conciliação Bancária TGA (Versão 1.1.0)",
+            text="Conciliação Bancária TGA (Versão 1.2.0)",
             font=("Arial", 19, "bold"),
         )
         self.label_titulo.pack(pady=(8, 4))
@@ -706,9 +1035,9 @@ class AppConciliacao(ctk.CTk):
             fg_color="#6c757d",
             hover_color="#5a6268",
             height=34,
-            width=130,
+            width=125,
         )
-        self.btn_regras.pack(side="right", padx=(6, 12), pady=8)
+        self.btn_regras.pack(side="right", padx=(4, 12), pady=8)
 
         self.btn_taxas_cartoes = ctk.CTkButton(
             self.frame_banco,
@@ -718,9 +1047,21 @@ class AppConciliacao(ctk.CTk):
             fg_color="#8e44ad",
             hover_color="#732d91",
             height=34,
-            width=145,
+            width=140,
         )
-        self.btn_taxas_cartoes.pack(side="right", padx=6, pady=8)
+        self.btn_taxas_cartoes.pack(side="right", padx=4, pady=8)
+
+        self.btn_sugestoes = ctk.CTkButton(
+            self.frame_banco,
+            text="💡 Sugestões (0)",
+            command=self.abrir_janela_sugestoes,
+            font=("Arial", 12, "bold"),
+            fg_color="#d35400",
+            hover_color="#ba4a00",
+            height=34,
+            width=150,
+        )
+        self.btn_sugestoes.pack(side="right", padx=4, pady=8)
 
         self.btn_ver_conciliados = ctk.CTkButton(
             self.frame_banco,
@@ -730,9 +1071,9 @@ class AppConciliacao(ctk.CTk):
             fg_color="#1f6feb",
             hover_color="#1a56c4",
             height=34,
-            width=160,
+            width=155,
         )
-        self.btn_ver_conciliados.pack(side="right", padx=6, pady=8)
+        self.btn_ver_conciliados.pack(side="right", padx=4, pady=8)
 
         self.btn_executar = ctk.CTkButton(
             self,
@@ -800,9 +1141,9 @@ class AppConciliacao(ctk.CTk):
             hover_color="#218838",
             state="disabled",
             height=32,
-            width=195,
+            width=190,
         )
-        self.btn_vincular.pack(side="right", padx=12, pady=6)
+        self.btn_vincular.pack(side="right", padx=(4, 12), pady=6)
 
         self.btn_limpar_sel = ctk.CTkButton(
             self.frame_acao_manual,
@@ -812,9 +1153,21 @@ class AppConciliacao(ctk.CTk):
             fg_color="#444444",
             hover_color="#555555",
             height=32,
-            width=120,
+            width=115,
         )
         self.btn_limpar_sel.pack(side="right", padx=4, pady=6)
+
+        self.btn_imprimir_pendentes = ctk.CTkButton(
+            self.frame_acao_manual,
+            text="🖨 Imprimir Pendentes",
+            command=self.acao_imprimir_pendentes,
+            font=("Arial", 12, "bold"),
+            fg_color="#34495e",
+            hover_color="#2c3e50",
+            height=32,
+            width=165,
+        )
+        self.btn_imprimir_pendentes.pack(side="right", padx=4, pady=6)
 
         self.frame_inferior = ctk.CTkFrame(self.frame_grade)
         self.frame_inferior.grid(row=1, column=0, sticky="nsew")
@@ -844,7 +1197,7 @@ class AppConciliacao(ctk.CTk):
 
         self.btn_versao = ctk.CTkButton(
             self.frame_botoes_inf,
-            text="ℹ Versão 1.1.0",
+            text="ℹ Versão 1.2.0",
             command=self.abrir_janela_versao,
             font=("Arial", 11, "bold"),
             fg_color="#17a2b8",
@@ -908,6 +1261,105 @@ class AppConciliacao(ctk.CTk):
             self.janela_conciliados_ref.focus()
             return
         self.janela_conciliados_ref = JanelaConciliados(self)
+
+    def abrir_janela_sugestoes(self):
+        JanelaSugestoes(self, self.sugestoes_atuais, self.avisos_sugestoes)
+
+    def aplicar_sugestao_na_selecao(self, sug):
+        self.selecionados_ofx = set(sug.get("ofx_indices", []))
+        self.selecionados_bd = set(sug.get("bd_indices", []))
+        self.renderizar_pendentes()
+        self.atualizar_barra_selecao()
+
+    def _atualizar_sugestoes(self):
+        sugestoes, avisos = calcular_sugestoes_exatas(
+            self.pendentes_ofx, self.pendentes_bd, max_itens=8
+        )
+        self.sugestoes_atuais = sugestoes
+        self.avisos_sugestoes = avisos
+        self.btn_sugestoes.configure(text=f"💡 Sugestões ({len(sugestoes)})")
+        for a in avisos:
+            self.log(f"[SUGESTÕES] {a}")
+        if sugestoes:
+            self.log(f"[SUGESTÕES] {len(sugestoes)} opção(ões) exata(s) encontrada(s).")
+
+    def _escolher_orientacao_impressao(self):
+        escolha = {"orientacao": None}
+
+        dlg = ctk.CTkToplevel(self)
+        dlg.title("Orientação de Impressão")
+        dlg.geometry("360x140")
+        dlg.resizable(False, False)
+        dlg.transient(self)
+        dlg.grab_set()
+
+        ctk.CTkLabel(
+            dlg,
+            text="Escolha a orientação para pré-visualizar:",
+            font=("Arial", 13, "bold"),
+        ).pack(pady=(18, 12))
+
+        frame_btns = ctk.CTkFrame(dlg, fg_color="transparent")
+        frame_btns.pack()
+
+        def _definir(valor):
+            escolha["orientacao"] = valor
+            dlg.destroy()
+
+        ctk.CTkButton(
+            frame_btns,
+            text="Retrato",
+            width=120,
+            height=34,
+            font=("Arial", 12, "bold"),
+            command=lambda: _definir("retrato"),
+        ).pack(side="left", padx=8)
+
+        ctk.CTkButton(
+            frame_btns,
+            text="Paisagem",
+            width=120,
+            height=34,
+            font=("Arial", 12, "bold"),
+            command=lambda: _definir("paisagem"),
+        ).pack(side="left", padx=8)
+
+        self.wait_window(dlg)
+        return escolha["orientacao"]
+
+    def acao_imprimir_pendentes(self):
+        if not self.pendentes_ofx and not self.pendentes_bd and not self.status_texto_atual:
+            messagebox.showwarning(
+                "Aviso", "Execute uma conciliação antes de imprimir os pendentes."
+            )
+            return
+
+        orientacao = self._escolher_orientacao_impressao()
+        if not orientacao:
+            return
+
+        banco_label = (
+            "Sicredi (748)" if str(self.banco_var.get()) == "748" else "Sicoob (756)"
+        )
+        saldo_ofx_str = f"OFX: R$ {self._formatar_moeda(self.val_saldo_ofx)}"
+        saldo_bd_str = f"TGA: R$ {self._formatar_moeda(self.val_saldo_sis)}"
+
+        try:
+            caminho_pdf = gerar_pdf_pendentes_temp(
+                pendentes_ofx=self.pendentes_ofx,
+                pendentes_bd=self.pendentes_bd,
+                banco_label=banco_label,
+                orientacao=orientacao,
+                status_resumo=self.status_texto_atual,
+                saldo_ofx_str=saldo_ofx_str,
+                saldo_bd_str=saldo_bd_str,
+            )
+            abrir_pdf_temporario(caminho_pdf)
+        except Exception as e:
+            messagebox.showerror(
+                "Erro ao Gerar PDF",
+                f"Não foi possível gerar o PDF temporário:\n{e}",
+            )
 
     def abrir_janela_debug(self):
         JanelaDebug(self, self.log_acumulado)
@@ -981,7 +1433,7 @@ class AppConciliacao(ctk.CTk):
         valores_batem = (
             len(self.selecionados_ofx) > 0
             and len(self.selecionados_bd) > 0
-            and abs(dif) < Decimal("0.01")
+            and dif == Decimal("0")
         )
 
         if valores_batem:
@@ -1013,7 +1465,7 @@ class AppConciliacao(ctk.CTk):
         if (
             not self.selecionados_ofx
             or not self.selecionados_bd
-            or abs(soma_ofx - soma_bd) >= Decimal("0.01")
+            or soma_ofx != soma_bd
         ):
             return
 
@@ -1121,6 +1573,7 @@ class AppConciliacao(ctk.CTk):
         self._atualizar_contador_conciliados()
         self.renderizar_pendentes()
         self.atualizar_barra_selecao()
+        self._atualizar_sugestoes()
 
     def atualizar_cabecalho_status(self):
         saldos_batem = abs(self.val_saldo_ofx - self.val_saldo_sis) < Decimal("0.01")
@@ -1128,18 +1581,23 @@ class AppConciliacao(ctk.CTk):
         dif_saldo = self.val_saldo_ofx - self.val_saldo_sis
 
         if sem_pendentes and saldos_batem:
+            self.status_texto_atual = "BANCO CONCILIADO"
             self.lbl_status_conc.configure(
                 text="★ BANCO CONCILIADO",
                 font=("Arial", 13, "bold"),
                 text_color="#145a32",
             )
         elif saldos_batem:
+            self.status_texto_atual = "CONCILIADO POR SALDO (COM PENDÊNCIAS)"
             self.lbl_status_conc.configure(
                 text="⚡ CONCILIADO POR SALDO (COM PENDÊNCIAS)",
                 font=("Arial", 13, "bold"),
                 text_color="#e67e22",
             )
         else:
+            self.status_texto_atual = (
+                f"NÃO CONCILIADO | DIFERENÇA DE SALDO: R$ {self._formatar_moeda(dif_saldo)}"
+            )
             self.lbl_status_conc.configure(
                 text=f"✖ NÃO CONCILIADO  |  DIFERENÇA DE SALDO: R$ {self._formatar_moeda(dif_saldo)}",
                 font=("Arial", 13, "bold"),
@@ -1372,6 +1830,7 @@ class AppConciliacao(ctk.CTk):
             self._atualizar_contador_conciliados()
             self.renderizar_pendentes()
             self.atualizar_barra_selecao()
+            self._atualizar_sugestoes()
             self.log("\nProcesso concluído com sucesso!")
 
         except Exception as e:
